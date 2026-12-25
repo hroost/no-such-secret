@@ -14,3 +14,6 @@ minimumReleaseAgeExclude:
   - '@typescript-eslint/utils@8.73.0'
   - '@typescript-eslint/visitor-keys@8.73.0'
   - typescript-eslint@8.73.0
+overrides:
+  # Miniflare pins ws; require the patched 8.x release throughout the toolchain.
+  'ws@>=8.0.0 <8.23.0': ^8.23.4
