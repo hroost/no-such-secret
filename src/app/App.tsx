@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { decryptSecret } from "../crypto/decrypt";
 import { encryptSecret } from "../crypto/encrypt";
 import { parseFragment } from "../crypto/fragment";
@@ -80,27 +80,52 @@ export function LinkResult({ link, kind }: { link: string; kind: "share" | "requ
   return <Shell><section className="panel success"><p className="eyebrow">{kind === "request" ? "REQUEST CREATED" : "ENCRYPTED UPLOAD COMPLETE"}</p><h1>{heading}</h1><p>{description}</p><code>{link}</code><button onClick={() => void copy(link).then(() => setCopied(true))}>{copied ? "Copied" : "Copy secure link"}</button></section></Shell>;
 }
 
+class InputError extends Error {}
+
+async function readContent(kind: "text" | "file", text: string, file: File | null, maximum: number): Promise<Content> {
+  const sizeError = `Use a non-empty secret no larger than ${sizeLabel(maximum)}.`;
+  if (kind === "text") {
+    const bytes = new TextEncoder().encode(text);
+    if (!bytes.length || bytes.length > maximum) throw new InputError(sizeError);
+    return { metadata: { kind }, bytes };
+  }
+  if (!file) throw new InputError("Choose a file.");
+  if (!file.size || file.size > maximum) throw new InputError(sizeError);
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch {
+    throw new InputError("Unable to read the file. Choose it again.");
+  }
+  if (!bytes.length || bytes.length > maximum) throw new InputError(sizeError);
+  return { metadata: { kind, filename: file.name, mimeType: file.type || "application/octet-stream" }, bytes };
+}
+
 function CreateShare() {
   const config = useConfig();
   const [audience, setAudience] = useState<Audience>("internal"); const [ttl, setTtl] = useState(DEFAULT_TTL_SECONDS); const [kind, setKind] = useState<"text" | "file">("text");
   const [text, setText] = useState(""); const [file, setFile] = useState<File | null>(null); const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [link, setLink] = useState("");
   useEffect(() => setTtl(config.defaultTtlSeconds), [config.defaultTtlSeconds]);
+  const submitting = useRef(false);
   async function submit(event: React.FormEvent) {
-    event.preventDefault(); setError("");
-    let content: Content;
-    if (kind === "text") { const bytes = new TextEncoder().encode(text); content = { metadata: { kind: "text" }, bytes }; }
-    else if (file) content = { metadata: { kind: "file", filename: file.name, mimeType: file.type || "application/octet-stream" }, bytes: new Uint8Array(await file.arrayBuffer()) };
-    else { setError("Choose a file."); return; }
-    if (!content.bytes.byteLength) { setError("Enter text or choose a non-empty file."); return; }
-    if (content.bytes.byteLength > config.maxPlaintextBytes) { setError(`The maximum size is ${sizeLabel(config.maxPlaintextBytes)}.`); return; }
+    event.preventDefault();
+    if (submitting.current) return;
+    submitting.current = true;
     setBusy(true);
+    setError("");
     try {
+      const content = await readContent(kind, text, file, config.maxPlaintextBytes);
       const encrypted = await encryptSecret(content.metadata, content.bytes);
       const response = await api("/api/internal/shares", { method: "POST", body: JSON.stringify({ audience, ttlSeconds: ttl, ...encrypted.upload }) });
       const created = await response.json().catch(() => null) as { id?: string } | null;
       if (!response.ok || !created?.id) throw new Error("Unable to create secure link.");
       setLink(`${baseUrl(config)}${secretPath(audience, "share", created.id)}#${encrypted.fragment}`);
-    } catch { setError("Unable to create the secure link. Please try again."); } finally { setBusy(false); }
+    } catch (error) {
+      setError(error instanceof InputError ? error.message : "Unable to send the secret. Check the link and try again.");
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
   }
   if (link) return <LinkResult link={link} kind="share" />;
   return <Shell><section className="panel"><p className="eyebrow">CREATE A SHARE</p><h1>Share a secret</h1><form onSubmit={submit}><Scope action="share" audience={audience} onChange={setAudience} /><fieldset><legend>Content</legend><label><input type="radio" checked={kind === "text"} onChange={() => setKind("text")} /> Text</label><label><input type="radio" checked={kind === "file"} onChange={() => setKind("file")} /> File</label><ContentLimits kind={kind} />{kind === "text" ? <textarea aria-describedby="content-limits" value={text} onChange={(event) => setText(event.target.value)} placeholder="Enter the secret…" maxLength={MAX_PLAINTEXT_BYTES} /> : <input type="file" aria-describedby="content-limits" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />}</fieldset><Expiry value={ttl} onChange={setTtl} />{error && <p className="error">{error}</p>}<button disabled={busy}>{busy ? "Encrypting…" : "Create secure link"}</button></form></section></Shell>;
@@ -119,13 +144,25 @@ function SubmitRequest({ audience, id }: { audience: Audience; id: string }) {
   const config = useConfig();
   const [kind, setKind] = useState<"text" | "file">("text"); const [text, setText] = useState(""); const [file, setFile] = useState<File | null>(null); const [error, setError] = useState(""); const [link, setLink] = useState(""); const [busy, setBusy] = useState(false); const [unavailable, setUnavailable] = useState(false);
   useEffect(() => { void fetch(`/api/${routeScope(audience)}/requests/${id}/status`, { cache: "no-store", credentials: "same-origin" }).then(async (response) => { const value = await response.json().catch(() => null) as { status?: string } | null; setUnavailable(!response.ok || value?.status !== "open"); }).catch(() => setUnavailable(true)); }, [audience, id]);
+  const submitting = useRef(false);
   async function submit(event: React.FormEvent) {
-    event.preventDefault(); setError(""); let content: Content;
-    if (kind === "text") content = { metadata: { kind: "text" }, bytes: new TextEncoder().encode(text) };
-    else if (file) content = { metadata: { kind: "file", filename: file.name, mimeType: file.type || "application/octet-stream" }, bytes: new Uint8Array(await file.arrayBuffer()) };
-    else { setError("Choose a file."); return; }
-    if (!content.bytes.byteLength || content.bytes.byteLength > config.maxPlaintextBytes) { setError(`Use a non-empty secret no larger than ${sizeLabel(config.maxPlaintextBytes)}.`); return; }
-    setBusy(true); try { const encrypted = await encryptSecret(content.metadata, content.bytes); const response = await api(`/api/${routeScope(audience)}/requests/${id}/submit`, { method: "POST", body: JSON.stringify(encrypted.upload) }); if (!response.ok) throw new Error(); setLink(`${baseUrl(config)}/internal/request/${id}#${encrypted.fragment}`); } catch { setError("This secure request is no longer accepting submissions."); } finally { setBusy(false); }
+    event.preventDefault();
+    if (submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const content = await readContent(kind, text, file, config.maxPlaintextBytes);
+      const encrypted = await encryptSecret(content.metadata, content.bytes);
+      const response = await api(`/api/${routeScope(audience)}/requests/${id}/submit`, { method: "POST", body: JSON.stringify(encrypted.upload) });
+      if (!response.ok) throw new Error();
+      setLink(`${baseUrl(config)}/internal/request/${id}#${encrypted.fragment}`);
+    } catch (error) {
+      setError(error instanceof InputError ? error.message : "Unable to send the secret. Check the link and try again.");
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
   }
   if (link) return <LinkResult link={link} kind="submission" />;
   if (unavailable) return <Shell><section className="panel warning"><h1>Request unavailable</h1><p>This secure request is no longer accepting submissions.</p></section></Shell>;
@@ -137,10 +174,20 @@ function RevealedText({ value }: { value: string }) {
   return <><textarea readOnly value={visible ? value : "••••••••"} aria-label="Revealed secret" /><div className="actions"><button onClick={() => setVisible((current) => !current)}>{visible ? "Hide" : "Show"} secret</button><button onClick={() => void copy(value)}>Copy secret</button></div></>;
 }
 
+function FileDownload({ bytes, mimeType, filename }: { bytes: Uint8Array; mimeType: string; filename: string }) {
+  const [href, setHref] = useState<string>();
+  useEffect(() => {
+    const url = URL.createObjectURL(new Blob([asArrayBuffer(bytes)], { type: mimeType }));
+    setHref(url);
+    return () => URL.revokeObjectURL(url);
+  }, [bytes, mimeType]);
+  return <a className="button" href={href} download={safeFilename(filename)}>Download {safeFilename(filename)}</a>;
+}
+
 function Reveal({ audience, mode, id }: { audience: Audience; mode: Mode; id: string }) {
   const [result, setResult] = useState<Content | null>(null); const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const fragment = useMemo(() => { try { return parseFragment(location.hash); } catch { return null; } }, []);
   async function reveal() { if (!fragment) { setError("This secure link is incomplete or invalid."); return; } setBusy(true); setError(""); try { const response = await api(`/api/${routeScope(audience)}/${mode}s/${id}/reveal`, { method: "POST", body: JSON.stringify({ claim: encodeBase64Url(fragment.claim) }) }); const nonce = response.headers.get("x-secret-nonce"); if (!response.ok || !nonce) throw new Error(); const content = await decryptSecret(fragment.key, nonce, new Uint8Array(await response.arrayBuffer())); setResult({ metadata: content.metadata, bytes: content.content }); } catch { setError("This secret is unavailable or could not be decrypted."); } finally { setBusy(false); } }
-  if (result) { if (result.metadata.kind === "file") { const blob = new Blob([asArrayBuffer(result.bytes)], { type: result.metadata.mimeType }); const href = URL.createObjectURL(blob); return <Shell><section className="panel success"><h1>Secret revealed</h1><p>The server-side secret is now consumed.</p><a className="button" href={href} download={safeFilename(result.metadata.filename)}>Download {safeFilename(result.metadata.filename)}</a></section></Shell>; } const value = new TextDecoder().decode(result.bytes); return <Shell><section className="panel success"><h1>Secret revealed</h1><p>The server-side secret is now consumed.</p><RevealedText value={value} /></section></Shell>; }
+  if (result) { if (result.metadata.kind === "file") { return <Shell><section className="panel success"><h1>Secret revealed</h1><p>The server-side secret is now consumed.</p><FileDownload bytes={result.bytes} {...result.metadata} /></section></Shell>; } const value = new TextDecoder().decode(result.bytes); return <Shell><section className="panel success"><h1>Secret revealed</h1><p>The server-side secret is now consumed.</p><RevealedText value={value} /></section></Shell>; }
   return <Shell><section className="panel warning"><p className="eyebrow">ONE-TIME REVEAL</p><h1>Reveal secret</h1><p>This can only be done once. After revealing, it cannot be retrieved again.</p>{error && <p className="error">{error}</p>}<button onClick={() => void reveal()} disabled={busy}>{busy ? "Revealing…" : "Reveal secret"}</button></section></Shell>;
 }
 

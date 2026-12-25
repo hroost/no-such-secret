@@ -58,7 +58,6 @@ export class SecretObject extends DurableObject<Env> {
     if (existing || !body.id || !body.audience || !body.ttlSeconds || !body.upload) return unavailable();
     const now = Date.now();
     const record: SecretRecord = { schemaVersion: 1, id: body.id, mode: "share", audience: body.audience, state: "UPLOADING", createdAt: now, expiresAt: now + body.ttlSeconds * 1000, ttlSeconds: body.ttlSeconds, ...(body.createdBy ? { createdBy: body.createdBy } : {}) };
-    await this.ctx.storage.put(recordKey, record);
     return this.storeUpload(record, body.upload, true);
   }
 
@@ -73,32 +72,61 @@ export class SecretObject extends DurableObject<Env> {
 
   private async submit(record: SecretRecord, body: RequestBody): Promise<Response> {
     if (!canSubmit(record) || !body.upload) return json({ error: "unavailable" }, 409);
-    record.state = "UPLOADING";
-    await this.ctx.storage.put(recordKey, record);
     return this.storeUpload(record, body.upload, false);
   }
 
   private async storeUpload(record: SecretRecord, upload: UploadManifest, isShare: boolean): Promise<Response> {
     const objectKey = `payload/${encodeBase64Url(crypto.getRandomValues(new Uint8Array(24)))}`;
+    // Commit the cleanup information before crossing the R2 boundary.
+    const deadline = Math.min(record.expiresAt, Date.now() + 5 * 60_000);
+    const reserved = await this.ctx.storage.transaction(async (tx) => {
+      const current = await tx.get<SecretRecord>(recordKey);
+      if (isShare ? !!current : !current || !canSubmit(current)) return false;
+      await tx.put(recordKey, { ...record, state: "UPLOADING", payloadObjectKey: objectKey });
+      await tx.setAlarm(deadline);
+      return true;
+    });
+    if (!reserved) return json({ error: "unavailable" }, 409);
+
     try {
       const ciphertext = decodeBase64Url(upload.ciphertext);
       await this.env.PAYLOADS.put(objectKey, ciphertext, { httpMetadata: { contentType: "application/octet-stream" }, customMetadata: { nonce: upload.nonce } });
-      const now = Date.now();
-      record.state = "FILLED";
-      record.filledAt = now;
-      record.expiresAt = isShare ? record.expiresAt : now + record.ttlSeconds * 1000;
-      record.payloadObjectKey = objectKey;
-      record.encryptedByteLength = ciphertext.byteLength;
-      record.claimVerifier = upload.claimVerifier;
-      await this.ctx.storage.put(recordKey, record);
-      await this.ctx.storage.setAlarm(record.expiresAt);
-      return json({ ok: true }, 201);
+      const committed = await this.ctx.storage.transaction(async (tx) => {
+        const pending = await tx.get<SecretRecord>(recordKey);
+        const now = Date.now();
+        if (pending?.state !== "UPLOADING" || pending.payloadObjectKey !== objectKey || now >= deadline) return false;
+        const filled: SecretRecord = {
+          ...pending, state: "FILLED", filledAt: now,
+          expiresAt: isShare ? pending.expiresAt : now + pending.ttlSeconds * 1000,
+          encryptedByteLength: ciphertext.byteLength, claimVerifier: upload.claimVerifier,
+        };
+        await tx.put(recordKey, filled);
+        await tx.setAlarm(filled.expiresAt);
+        return true;
+      });
+      if (committed) return json({ ok: true }, 201);
     } catch {
-      if (record.mode === "request") { record.state = "OPEN"; await this.ctx.storage.put(recordKey, record); }
-      else await this.ctx.storage.delete(recordKey);
-      await this.env.PAYLOADS.delete(objectKey);
-      return json({ error: "unavailable" }, 503);
+      // The alarm also retries cleanup if the immediate rollback fails.
     }
+    await this.rollbackUpload(objectKey);
+    return json({ error: "unavailable" }, 503);
+  }
+
+  private async rollbackUpload(objectKey: string): Promise<void> {
+    await this.env.PAYLOADS.delete(objectKey);
+    await this.ctx.storage.transaction(async (tx) => {
+      const current = await tx.get<SecretRecord>(recordKey);
+      if (current?.state !== "UPLOADING" || current.payloadObjectKey !== objectKey) return;
+      if (current.mode === "request" && !isExpired(current)) {
+        delete current.payloadObjectKey;
+        current.state = "OPEN";
+        await tx.put(recordKey, current);
+        await tx.setAlarm(current.expiresAt);
+      } else {
+        await tx.delete(recordKey);
+        await tx.deleteAlarm();
+      }
+    });
   }
 
   private async reveal(record: SecretRecord, body: RequestBody): Promise<Response> {
@@ -123,6 +151,10 @@ export class SecretObject extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     const record = await this.ctx.storage.get<SecretRecord>(recordKey);
-    if (record) await this.expireIfNeeded(record);
+    if (record?.state === "UPLOADING" && record.payloadObjectKey) {
+      await this.rollbackUpload(record.payloadObjectKey);
+    } else if (record) {
+      await this.expireIfNeeded(record);
+    }
   }
 }

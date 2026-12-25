@@ -3,7 +3,7 @@
 ## Before deployment
 
 - Use separate Worker, R2 bucket, Durable Object namespace, rate-limit namespace, Access application, hostname, and credentials for each environment.
-- Keep R2 private and set a lifecycle rule longer than the application's maximum seven-day TTL as defense in depth.
+- Keep R2 private and verify that a lifecycle rule deletes objects under `payload/` after eight days. This covers orphaned writes beyond the maximum seven-day TTL. The Worker records the object key before writing to R2 and schedules recovery after five minutes or at expiry, whichever comes first. Recovery deletes the partial payload and reopens only unexpired requests.
 - Verify `INTERNAL_AUTH_BYPASS` is absent or `false`. It is for local development only.
 - Review configuration for example domains, account identifiers, secrets, and unexpected third-party origins.
 - Run `pnpm install --frozen-lockfile`, `pnpm run check`, `pnpm run lint`, `pnpm test`, `pnpm run build`, and `pnpm exec wrangler deploy --dry-run`.

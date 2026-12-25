@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { encryptSecret } from "../../src/crypto/encrypt";
 import { act } from "react";
 import { webcrypto } from "node:crypto";
 import { createRoot, type Root } from "react-dom/client";
@@ -36,7 +37,7 @@ describe("recipient navigation", () => {
   it.each(["internal", "public"])("submits an encrypted file through the %s API", async (scope) => {
     window.history.replaceState(null, "", `/${scope}/request/test-id`);
     await act(async () => root.render(<App />));
-    await act(async () => container.querySelectorAll<HTMLInputElement>('input[type="radio"]')[1]!.click());
+    await act(async () => Array.from(container.querySelectorAll<HTMLInputElement>('input[type="radio"]')).at(-1)!.click());
     const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
     Object.defineProperty(input, "files", { value: [new File(["disposable test"], "test.txt")] });
     await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
@@ -82,4 +83,50 @@ describe("completion instructions", () => {
     expect(container.textContent).toContain(instruction);
     if (kind === "share") expect(container.textContent).not.toContain("submission link");
   });
+});
+
+it.each(["/share", "/public/request/test-id"])("guards file reads and unlocks after errors on %s", async (path) => {
+  window.history.replaceState(null, "", path);
+  await act(async () => root.render(<App />));
+  await act(async () => Array.from(container.querySelectorAll<HTMLInputElement>('input[type="radio"]')).at(-1)!.click());
+  const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const read = vi.fn(async () => { throw new Error("read failed"); });
+  const file = { size: 12 * 1024 * 1024, arrayBuffer: read };
+  Object.defineProperty(input, "files", { value: [file] });
+  await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
+  const submit = () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await act(async () => { submit(); });
+  expect(read).not.toHaveBeenCalled();
+  file.size = 10;
+  await act(async () => { submit(); submit(); });
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(container.textContent).toContain("Unable to read");
+  await act(async () => { submit(); });
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("revokes a decrypted file URL when leaving the reveal view", async () => {
+  const encrypted = await encryptSecret({ kind: "file", filename: "example.txt", mimeType: "text/plain" }, new Uint8Array([42]));
+  window.history.replaceState(null, "", "/internal/share/test-id#" + encrypted.fragment);
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(Buffer.from(encrypted.upload.ciphertext, "base64url"), {
+    headers: { "x-secret-nonce": encrypted.upload.nonce },
+  })));
+  const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  try {
+    await act(async () => root.render(<App />));
+    await act(async () => container.querySelector("button")!.click());
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(create).toHaveBeenCalled();
+    });
+    expect(container.querySelector("a[download]")?.getAttribute("href")).toBe("blob:test");
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(revoke).not.toHaveBeenCalled();
+    await act(async () => root.render(null));
+    expect(revoke).toHaveBeenCalledWith("blob:test");
+  } finally {
+    create.mockRestore();
+    revoke.mockRestore();
+  }
 });
