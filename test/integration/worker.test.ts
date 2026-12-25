@@ -1,4 +1,4 @@
-import { createExecutionContext, env, reset, SELF, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, env, reset, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import worker from "../../worker/index";
 import { encodeBase64Url } from "../../src/crypto/base64url";
@@ -99,5 +99,30 @@ describe("Worker security boundaries", () => {
     expect(response.status).toBe(200);
     const result = await decryptSecret(fragment.key, response.headers.get("x-secret-nonce")!, new Uint8Array(await response.arrayBuffer()));
     expect(new TextDecoder().decode(result.content)).toBe("still available");
+  });
+});
+
+it.each(["request", "share"] as const)("recovers an interrupted %s upload", async (mode) => {
+  const stub = env.SECRETS.get(env.SECRETS.idFromName(mode));
+  const key = "payload/interrupted";
+  const expiresAt = Date.now() + 3600000;
+  await env.PAYLOADS.put(key, "test");
+  await runInDurableObject(stub, async (_, state) => {
+    await state.storage.put("record", {
+      schemaVersion: 1, mode, id: mode, state: "UPLOADING", audience: "external",
+      createdAt: Date.now(), expiresAt, ttlSeconds: 3600, payloadObjectKey: key,
+    });
+    await state.storage.setAlarm(Date.now() + 60000);
+  });
+  expect(await runDurableObjectAlarm(stub)).toBe(true);
+  expect(await env.PAYLOADS.head(key)).toBeNull();
+  await runInDurableObject(stub, async (_, state) => {
+    const record = await state.storage.get("record");
+    if (mode === "share") expect(record).toBeUndefined();
+    else {
+      expect(record).toMatchObject({ state: "OPEN", expiresAt });
+      expect(record).not.toHaveProperty("payloadObjectKey");
+      expect(await state.storage.getAlarm()).toBe(expiresAt);
+    }
   });
 });

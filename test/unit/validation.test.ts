@@ -1,3 +1,4 @@
+import { configuredLimits } from "../../src/shared/limits";
 import { describe, expect, it } from "vitest";
 import { encodeBase64Url } from "../../src/crypto/base64url";
 import { exposedStatus, parseUpload } from "../../worker/validation/input";
@@ -36,4 +37,10 @@ describe("API validation", () => {
     const request = new Request("https://example.test", { method: "POST", body: "{}" });
     await expect(readJsonBody(request, 100)).resolves.toEqual({ ok: false, status: 415 });
   });
+});
+
+it("keeps the default expiry within the configured options", () => {
+  expect(configuredLimits({ ALLOWED_TTL_SECONDS: "3600" }).defaultTtlSeconds).toBe(3600);
+  expect(configuredLimits({ ALLOWED_TTL_SECONDS: "3600,86400", DEFAULT_TTL_SECONDS: "3600" }).defaultTtlSeconds).toBe(3600);
+  expect(configuredLimits({ ALLOWED_TTL_SECONDS: "invalid" }).defaultTtlSeconds).toBe(86400);
 });
